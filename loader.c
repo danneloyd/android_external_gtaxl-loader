@@ -5,8 +5,11 @@
  * gtaxlwifi loader, started by S-BOOT from BOOT and RECOVERY. S-BOOT keeps
  * Samsung's boot image format, limits the ramdisk to 14 MiB and ignores the
  * image's command line, so the image carries this loader as its "kernel",
- * followed by the real kernel (LZ4), the DTB, the ramdisk and the command
- * line. The loader starts Linux with them:
+ * followed by the real kernel (LZ4), the DTB and the command line. The
+ * ramdisk of BOOT stays in the boot image header, where Android's tools
+ * expect it: S-BOOT copies it to RAM and declares it in its own /chosen.
+ * The ramdisk of RECOVERY is over 14 MiB and follows the DTB in the
+ * payload. The loader starts Linux with them:
  *
  *   - INFORM3 back to "normal boot": S-BOOT remembers the last mode, and
  *     after one "reboot recovery" would start RECOVERY forever;
@@ -28,12 +31,13 @@
  *   - an entropy seed: the one Android keeps in the vendor space of misc
  *     plus timing jitter, hashed;
  *   - the kernel inflated to 0x50000000 with the MMU on, the DTB at
- *     0x4a000000 with /chosen filled in, the ramdisk left in place;
+ *     0x4a000000 with /chosen filled in, the ramdisk left where it is;
  *   - MMU off, jump, as the arm64 boot protocol says.
  *
- * A bad payload sends a BOOT image to the recovery and stops a RECOVERY
- * one; with an unreadable payload the image is told apart by INFORM3, so a
- * broken RECOVERY stops instead of restarting itself. A partition table
+ * A bad payload, or a BOOT image without a usable ramdisk in its header,
+ * sends a BOOT image to the recovery and stops a RECOVERY one; with an
+ * unreadable payload the image is told apart by INFORM3, so a broken
+ * RECOVERY stops instead of restarting itself. A partition table
  * without "super" (the factory table, or BOOT and RECOVERY flashed over
  * stock firmware) also goes to the recovery: Android cannot start there,
  * and the recovery installs it.
@@ -63,6 +67,8 @@
 #define DTB_ADDR	0x4a000000UL
 #define DTB_MAX		0x00100000UL
 #define CMDLINE_MAX	4096
+#define RAM_START	0x40000000UL
+#define RAMDISK_MAX	0x00e00000UL	/* S-BOOT rejects larger ones */
 
 #ifndef LOADER_VERSION
 #define LOADER_VERSION "gtaxl-loader"
@@ -323,6 +329,52 @@ static void append(const char *s)
 	memcpy(cmdline + have, s, add + 1);
 }
 
+static unsigned long fdt_ul(const void *prop, int len)
+{
+	if (len == 8)
+		return fdt64_to_cpu(*(const fdt64_t *)prop);
+	if (len == 4)
+		return fdt32_to_cpu(*(const fdt32_t *)prop);
+	return 0;
+}
+
+static int overlaps(unsigned long s, unsigned long e, unsigned long base,
+		    unsigned long size)
+{
+	return s < base + size && base < e;
+}
+
+/*
+ * The ramdisk of the boot image header, as S-BOOT left it: at the address
+ * its /chosen gives, within the RAM, clear of the image itself and of
+ * where the kernel and the DTB go.
+ */
+static int sboot_initrd(const void *fdt, const void *image_end,
+			unsigned long *start, unsigned long *end)
+{
+	const void *ps, *pe;
+	int node, ls, le;
+
+	if (!fdt || fdt_check_header(fdt))
+		return -1;
+	node = fdt_path_offset(fdt, "/chosen");
+	if (node < 0)
+		return -1;
+	ps = fdt_getprop(fdt, node, "linux,initrd-start", &ls);
+	pe = fdt_getprop(fdt, node, "linux,initrd-end", &le);
+	if (!ps || !pe)
+		return -1;
+	*start = fdt_ul(ps, ls);
+	*end = fdt_ul(pe, le);
+	if (*start < RAM_START || *end <= *start || *end - *start > RAMDISK_MAX ||
+	    overlaps(*start, *end, (unsigned long)_start,
+		     (unsigned long)image_end - (unsigned long)_start) ||
+	    overlaps(*start, *end, KERNEL_ADDR, KERNEL_MAX) ||
+	    overlaps(*start, *end, DTB_ADDR, DTB_MAX))
+		return -1;
+	return 0;
+}
+
 /* The command line of the image: one line of text */
 static void cmdline_from_payload(const char *text, size_t len)
 {
@@ -345,6 +397,7 @@ void __attribute__((noreturn)) loader_main(const void *sboot_fdt)
 	char val[128];
 	void *fdt = (void *)DTB_ADDR;
 	unsigned long t_entry = ticks();
+	unsigned long rd_start, rd_end;
 	int chosen, err;
 	long n;
 
@@ -373,6 +426,14 @@ void __attribute__((noreturn)) loader_main(const void *sboot_fdt)
 	    *(volatile unsigned long *)(KERNEL_ADDR + 16) > KERNEL_MAX)
 		fail(p);
 
+	if (p->ramdisk_size) {
+		rd_start = (unsigned long)(base + p->ramdisk_off);
+		rd_end = rd_start + p->ramdisk_size;
+	} else if (sboot_initrd(sboot_fdt, base + p->cmdline_off + p->cmdline_size,
+				&rd_start, &rd_end)) {
+		fail(p);
+	}
+
 	/* the DTB, with room for /chosen */
 	err = fdt_open_into(base + p->dtb_off, fdt, DTB_MAX);
 	if (err)
@@ -398,10 +459,8 @@ void __attribute__((noreturn)) loader_main(const void *sboot_fdt)
 	if (chosen < 0)
 		fail(p);
 	err = fdt_setprop_string(fdt, chosen, "bootargs", cmdline);
-	err |= fdt_setprop_u64(fdt, chosen, "linux,initrd-start",
-			       (unsigned long)(base + p->ramdisk_off));
-	err |= fdt_setprop_u64(fdt, chosen, "linux,initrd-end",
-			       (unsigned long)(base + p->ramdisk_off + p->ramdisk_size));
+	err |= fdt_setprop_u64(fdt, chosen, "linux,initrd-start", rd_start);
+	err |= fdt_setprop_u64(fdt, chosen, "linux,initrd-end", rd_end);
 	if (err)
 		fail(p);
 	set_panel(fdt, sargs);

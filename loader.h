@@ -24,7 +24,7 @@ struct payload {
 	uint32_t flags;
 	uint32_t kernel_off, kernel_size, kernel_raw_size;	/* lz4 -l */
 	uint32_t dtb_off, dtb_size;
-	uint32_t ramdisk_off, ramdisk_size;
+	uint32_t ramdisk_off, ramdisk_size;			/* 0: in the image header */
 	uint32_t cmdline_off, cmdline_size;			/* text */
 };
 
