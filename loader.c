@@ -143,6 +143,47 @@ static int cmdline_get(const char *line, const char *key, char *out, size_t outl
 	return -1;
 }
 
+static void append(const char *s);
+
+/* Forward only a validated board revision, never the whole S-BOOT command line. */
+static void forward_revision(const void *src, const char *args, void *dst)
+{
+	char val[16], opt[] = "androidboot.revision=000";
+	unsigned int rev = 256;
+	int len;
+	const fdt32_t *cell;
+
+	if (args && cmdline_get(args, "androidboot.revision", val, sizeof(val)) > 0) {
+		unsigned int n = 0;
+		const char *v = val;
+		while (*v >= '0' && *v <= '9' && n <= 255)
+			n = n * 10 + (*v++ - '0');
+		if (!*v && n <= 255)
+			rev = n;
+	}
+	if (rev > 255 && src && !fdt_check_header(src)) {
+		cell = fdt_getprop(src, 0, "model_info-system_rev", &len);
+		if (cell && len == 4)
+			rev = fdt32_to_cpu(*cell);
+	}
+	if (rev > 255) {
+		cell = fdt_getprop(dst, 0, "model_info-system_rev", &len);
+		if (cell && len == 4)
+			rev = fdt32_to_cpu(*cell);
+	}
+	if (rev <= 255) {
+		char *w = opt + sizeof("androidboot.revision=") - 1;
+		if (rev >= 100)
+			*w++ = '0' + rev / 100;
+		if (rev >= 10)
+			*w++ = '0' + rev / 10 % 10;
+		*w++ = '0' + rev % 10;
+		*w = 0;
+		append(opt);
+		fdt_setprop_u32(dst, 0, "model_info-system_rev", rev);
+	}
+}
+
 static const char *sboot_bootargs(const void *fdt)
 {
 	int node, len;
@@ -441,6 +482,7 @@ void __attribute__((noreturn)) loader_main(const void *sboot_fdt)
 
 	cmdline_from_payload(base + p->cmdline_off, p->cmdline_size);
 	sargs = sboot_bootargs(sboot_fdt);
+	forward_revision(sboot_fdt, sargs, fdt);
 	val[0] = 0;
 	if (sargs && cmdline_get(sargs, "androidboot.serialno", val, sizeof(val)) > 0) {
 		char opt[160] = "androidboot.serialno=";
