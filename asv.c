@@ -133,7 +133,7 @@ struct asv_domain {
 	uint32_t ngrp, nlev;
 	unsigned long levels;	/* u32[nlev], MHz */
 	unsigned long volts;	/* u8[nlev][ngrp] of the table version */
-	uint32_t subgrp, base, step, ssa1[8];
+	uint32_t subgrp, base, step, ssa1[8], table_version;
 };
 
 static int load_domain(unsigned long asv, unsigned long gen, const char *dom,
@@ -158,6 +158,7 @@ static int load_domain(unsigned long asv, unsigned long gen, const char *dom,
 			break;
 		off += a->nlev * a->ngrp;
 	}
+	a->table_version = ver;
 	a->volts = off;
 	if (off + a->nlev * a->ngrp > ECT_SIZE)
 		return -1;
@@ -175,7 +176,7 @@ static int load_domain(unsigned long asv, unsigned long gen, const char *dom,
 }
 
 /* get_asv_voltage() of the stock kernel, for the level at mhz */
-static int voltage(const struct asv_domain *a, uint32_t field, uint32_t mhz, uint32_t *uv)
+static int voltage(const struct asv_domain *a, uint32_t field, uint32_t mhz, uint32_t *uv, uint32_t *raw)
 {
 	int grp = field & 0xf, mod = (field >> 4) & 0xf;
 	unsigned int ssa10 = (field >> 8) & 3, ssa11 = (field >> 10) & 3;
@@ -193,6 +194,8 @@ static int voltage(const struct asv_domain *a, uint32_t field, uint32_t mhz, uin
 	if (lv == a->nlev)
 		return -1;
 	v = ect[a->volts + lv * a->ngrp + grp] * VOLT_STEP;
+	if (raw)
+		*raw = v;
 	v += lv < a->subgrp ? a->ssa1[ssa10] : a->ssa1[ssa11 + 4];
 	if (a->base && v < a->base + ssa0 * a->step)
 		v = a->base + ssa0 * a->step;
@@ -207,7 +210,7 @@ static int max_voltage(const struct asv_domain *a, uint32_t field, uint32_t *uv)
 
 	*uv = 0;
 	for (lv = 0; lv < a->nlev; lv++) {
-		if (u32_at(a->levels + 4 * lv, &f) || voltage(a, field, f, &v))
+		if (u32_at(a->levels + 4 * lv, &f) || voltage(a, field, f, &v, NULL))
 			return -1;
 		if (v > *uv)
 			*uv = v;
@@ -240,6 +243,60 @@ static void put_be32(void *p, uint32_t v)
 	b[3] = v;
 }
 
+/* Optional 1690 MHz OPP. Keep both thermal CPU limits at 1248 and 546 MHz. */
+static int cpu_1690_voltage(const struct asv_domain *a, uint32_t field,
+			    uint32_t version, uint32_t *target)
+{
+	uint32_t nominal, top, raw_nominal, raw_top;
+
+	/* Use the chip's own table. Reject an absent row, a placeholder
+	 * or a request outside the common CPU rail's limits. */
+	if (a->table_version != version ||
+	    voltage(a, field, 1586, &nominal, &raw_nominal) ||
+	    voltage(a, field, 1690, &top, &raw_top) ||
+	    raw_top <= 900000 || raw_top <= raw_nominal ||
+	    top < raw_top || top <= nominal || top > VOLT_MAX - VOLT_MARGIN)
+		return -1;
+	*target = top + VOLT_MARGIN;
+	return 0;
+}
+
+static void enable_cpu_1690(void *fdt, int *cpu)
+{
+	int map[2], len;
+	uint32_t cells[2][9];
+	const char *paths[] = {
+		"/thermal-zones/soc-thermal/cooling-maps/map1",
+		"/thermal-zones/soc-thermal/cooling-maps/map3",
+	};
+
+	for (int i = 0; i < 2; i++) {
+		const void *prop;
+		if (cpu[i] < 0 || !fdt_getprop(fdt, cpu[i], "status", &len) || len != 5)
+			return;
+		map[i] = fdt_path_offset(fdt, paths[i]);
+		if (map[i] < 0)
+			return;
+		prop = fdt_getprop(fdt, map[i], "cooling-device", &len);
+		if (!prop || len != sizeof(cells[i]))
+			return;
+		memcpy(cells[i], prop, len);
+		for (int j = 0; j < 6; j++) {
+			if (!(j % 3))
+				continue;
+			if (be32(&cells[i][j]) != (i ? 10u : 3u))
+				return;
+			put_be32(&cells[i][j], i ? 11 : 4);
+		}
+	}
+	for (int i = 0; i < 2; i++)
+		if (fdt_setprop_inplace(fdt, map[i], "cooling-device",
+					cells[i], sizeof(cells[i])))
+			return;
+	for (int i = 0; i < 2; i++)
+		fdt_setprop_inplace(fdt, cpu[i], "status", "okay", 5);
+}
+
 void set_asv(void *fdt)
 {
 	static struct {
@@ -251,6 +308,7 @@ void set_asv(void *fdt)
 	unsigned long asv, gen;
 	unsigned int d, n = 0, i;
 	int table, node, chosen;
+	int cpu1690[2] = { -1, -1 };
 
 	for (i = 0; i < 4; i++)
 		if (smc_read(ASV_FUSES + 4 * i, &w[i])) {
@@ -311,12 +369,23 @@ void set_asv(void *fdt)
 			if (!hz || !mv)
 				continue;
 			mhz = (uint32_t)((((uint64_t)be32(hz) << 32 | be32((const char *)hz + 4)) + 500000) / 1000000);
-			if (n == NDOM * MAX_OPPS || voltage(&a, field, mhz, &uv) ||
-			    (len != 4 && len != 12)) {
+			if (d < 2 && mhz == 1690) {
+				if (!(w[3] & 0x80) || len != 12 ||
+				    cpu_1690_voltage(&a, field, ver, &uv) ||
+				    uv > be32(&mv[2]))
+					continue;
+				cpu1690[d] = node;
+			} else {
+				if (voltage(&a, field, mhz, &uv, NULL)) {
+					loader_log("asv-opp", mhz);
+					return;
+				}
+				uv += VOLT_MARGIN;
+			}
+			if (n == NDOM * MAX_OPPS || (len != 4 && len != 12)) {
 				loader_log("asv-opp", mhz);
 				return;
 			}
-			uv += VOLT_MARGIN;
 			if (d == DOM_G3D && uv < floor)
 				uv = floor;
 			if (uv < VOLT_MIN || uv > VOLT_MAX ||
@@ -340,8 +409,10 @@ void set_asv(void *fdt)
 		put_be32(&cells[0], opp[i].uv);
 		if (opp[i].cells == 3)
 			put_be32(&cells[1], opp[i].uv);
-		fdt_setprop_inplace(fdt, opp[i].node, "opp-microvolt", cells, opp[i].cells * 4);
+		if (fdt_setprop_inplace(fdt, opp[i].node, "opp-microvolt", cells, opp[i].cells * 4))
+			return;
 	}
+	enable_cpu_1690(fdt, cpu1690);
 	if (chosen >= 0) {
 		uint32_t cell;
 
